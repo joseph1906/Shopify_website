@@ -11,7 +11,6 @@ const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const multer = require("multer");
 
-/* ---------- Config (everything secret comes from .env) ---------- */
 const PORT = process.env.PORT || 4000;
 const DATABASE_URL = process.env.DATABASE_URL;
 const SECRET = process.env.JWT_SECRET || "";
@@ -29,7 +28,6 @@ if (problems.length) {
   process.exit(1);
 }
 
-// "Continue with Google" is optional: it only turns on when GOOGLE_CLIENT_ID is set in .env
 let googleClient = null;
 if (GOOGLE_CLIENT_ID) {
   const { OAuth2Client } = require("google-auth-library");
@@ -38,21 +36,43 @@ if (GOOGLE_CLIENT_ID) {
   console.warn("Note: GOOGLE_CLIENT_ID is not set, so 'Continue with Google' is switched off.");
 }
 
-const TYPES = { smartphones: "MOBILE", computers: "COMPUTER", wearables: "WEARABLE", audio: "AUDIO", gaming: "GAMING", home: "APPLIANCE", networking: "NETWORK" };
-const SUBS = ["routers", "mesh", "switches", "aps", "modems", "extenders"];
-const EXT = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" };
+const TYPES = { 
+  smartphones: "MOBILE", 
+  computers: "COMPUTER", 
+  wearables: "WEARABLE", 
+  audio: "AUDIO", 
+  gaming: "GAMING", 
+  home: "APPLIANCE", 
+  networking: "NETWORK" 
+};
+const SUBS = [
+  "routers", 
+  "mesh", 
+  "switches", 
+  "aps", 
+  "modems", 
+  "extenders"
+];
+const EXT = { 
+  "image/png": 
+  ".png", 
+  "image/jpeg": 
+  ".jpg", 
+  "image/webp": 
+  ".webp", 
+  "image/gif": 
+  ".gif" 
+};
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-/* ---------- Database connection (built for Neon, which sleeps when idle) ---------- */
 const pool = new Pool({
   connectionString: DATABASE_URL,
   max: 5,
-  idleTimeoutMillis: 10000, // close idle connections ourselves, before Neon does
-  connectionTimeoutMillis: 20000, // give a sleeping Neon database time to wake up
+  idleTimeoutMillis: 10000, 
+  connectionTimeoutMillis: 20000, 
   keepAlive: true,
 });
-// Neon drops connections when the database sleeps. Without this handler the error crashed the whole
-// server, and every product added by sellers looked like it had disappeared.
+
 pool.on("error", (e) => console.warn("Database connection dropped, it will reconnect:", e.message));
 process.on("unhandledRejection", (e) => console.error("Unhandled error:", e));
 
@@ -60,22 +80,22 @@ const query = async (text, params) => {
   try {
     return await pool.query(text, params);
   } catch (e) {
-    // a connection that Neon closed while it slept: try once more on a fresh connection
+
     if (/terminated|ECONNRESET|EPIPE|ETIMEDOUT|timeout/i.test(`${e.code || ""} ${e.message}`)) return pool.query(text, params);
     throw e;
   }
 };
 
-/* ---------- Pictures: stored inside the database so they never disappear ---------- */
-fs.mkdirSync("uploads", { recursive: true }); // old pictures from earlier versions are still served from here
+fs.mkdirSync("uploads", { recursive: true }); 
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024, files: 1 },
   fileFilter: (req, file, cb) =>
-    EXT[file.mimetype] ? cb(null, true) : cb(new Error("Only PNG, JPG, WEBP or GIF images are allowed")),
+    EXT[file.mimetype] ? 
+  cb(null, true) : 
+  cb(new Error("Only PNG, JPG, WEBP or GIF images are allowed")),
 });
 
-// Checks the real file contents (not just the name the browser sent)
 const sniff = (b) => {
   if (!b || b.length < 12) return null;
   if (b[0] === 0x89 && b.subarray(1, 4).toString() === "PNG") return "image/png";
@@ -88,14 +108,14 @@ const sniff = (b) => {
 async function saveImage(file) {
   const mime = sniff(file.buffer);
   if (!mime) return null;
-  const { rows } = await query("INSERT INTO images (mime, data) VALUES ($1, $2) RETURNING id", [mime, file.buffer]);
+  const { rows } = await query("INSERT INTO images (mime, data) VALUES ($1, $2) RETURNING id", 
+    [mime, file.buffer]);
   return `/api/images/${rows[0].id}`;
 }
 
-/* ---------- App ---------- */
 const app = express();
 app.disable("x-powered-by");
-if (process.env.TRUST_PROXY) app.set("trust proxy", 1); // set TRUST_PROXY=1 when hosted behind a proxy (Render, Railway…)
+if (process.env.TRUST_PROXY) app.set("trust proxy", 1); 
 const origin = process.env.CORS_ORIGIN;
 if (!origin || origin === "*") {
   if (process.env.NODE_ENV === "production") console.warn("WARNING: set CORS_ORIGIN to your website address.");
@@ -106,7 +126,12 @@ app.use((req, res, next) => {
   res.set("X-Content-Type-Options", "nosniff");
   next();
 });
-app.use("/uploads", express.static("uploads", { index: false, dotfiles: "deny" }));
+app.use("/uploads", express.static("uploads", 
+  { 
+    index: false, 
+    dotfiles: "deny" 
+  }
+));
 
 const wrap = (fn) => (req, res) =>
   fn(req, res).catch((e) => {
@@ -114,7 +139,6 @@ const wrap = (fn) => (req, res) =>
     res.status(500).json({ error: "Server error" });
   });
 
-/* ---------- Simple login limiter (10 tries / 15 min per IP) ---------- */
 const hits = new Map();
 const limiter = (max, windowMs) => (req, res, next) => {
   const now = Date.now();
@@ -135,8 +159,6 @@ setInterval(() => {
   for (const [k, v] of hits) if (now > v.reset) hits.delete(k);
 }, 10 * 60 * 1000).unref();
 
-/* ---------- Auth ---------- */
-// The role is read from the database on every request, so a deleted or changed account loses access immediately.
 const requireRole = (roles) => async (req, res, next) => {
   let payload;
   try {
@@ -156,7 +178,6 @@ const requireRole = (roles) => async (req, res, next) => {
   }
 };
 
-// Used to make "unknown user" take as long as "wrong password" (stops account guessing by timing)
 const DUMMY_HASH = bcrypt.hashSync("not-a-real-password", 12);
 
 const signIn = (user) => ({
@@ -165,47 +186,65 @@ const signIn = (user) => ({
 });
 
 const toProduct = (r) => ({
-  id: r.id, category: r.category, sub: r.sub, type: r.type, sku: r.sku, name: r.name, specs: r.specs,
-  price: Number(r.price), badge: r.badge, inStock: !!r.in_stock,
-  connectivity: typeof r.connectivity === "string" ? JSON.parse(r.connectivity) : r.connectivity || [],
+  id: r.id, 
+  category: r.category, 
+  sub: r.sub, 
+  type: r.type, 
+  sku: r.sku, 
+  name: r.name, 
+  specs: r.specs,
+  price: Number(r.price), 
+  badge: r.badge, 
+  inStock: !!r.in_stock,
+  connectivity: typeof r.connectivity === "string" ? 
+  JSON.parse(r.connectivity) : r.connectivity || [],
   image: r.image,
 });
-const getProduct = async (id) => (await query("SELECT * FROM products WHERE id = $1", [id])).rows[0];
+const getProduct = async (id) => 
+  (await query("SELECT * FROM products WHERE id = $1", [id])).rows[0];
 
-// Sign-up with email + password. The email is stored in the "username" column.
-app.post("/api/register", limiter(10, 15 * 60 * 1000), wrap(async (req, res) => {
+
+app.post("/api/register", 
+  limiter(10, 15 * 60 * 1000), 
+  wrap(async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const name = String(req.body.name || "").trim().replace(/\s+/g, " ").slice(0, 60);
-  // people choose "customer" or "seller" when they sign up; only sellers (and the admin) can add products
-  const role = req.body.accountType === "seller" ? "seller" : "customer";
+  
+  const role = req.body.accountType === "seller" ? 
+  "seller" : "customer";
   if (!name) return res.status(400).json({ error: "Please enter your name" });
-  if (!EMAIL_RE.test(email) || email.length > 254) return res.status(400).json({ error: "Please enter a valid email address" });
-  if (password.length < 8 || password.length > 100) return res.status(400).json({ error: "Password must be 8–100 characters" });
+  if (!EMAIL_RE.test(email) || email.length > 254) 
+    return res.status(400).json({ error: "Please enter a valid email address" });
+  if (password.length < 8 || password.length > 100) 
+    return res.status(400).json({ error: "Password must be 8–100 characters" });
   try {
-    // admin accounts can never be created from the website
     await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, $3, $4)", [email, name, await bcrypt.hash(password, 12), role]);
   } catch (e) {
-    if (e.code === "23505") return res.status(409).json({ error: "An account with that email already exists" });
+    if (e.code === "23505") 
+      return res.status(409).json({ error: "An account with that email already exists" });
     throw e;
   }
   res.status(201).json({ ok: true });
 }));
 
-// Email (or the admin username from .env) + password
-app.post("/api/login", limiter(10, 15 * 60 * 1000), wrap(async (req, res) => {
+app.post("/api/login", 
+  limiter(10, 15 * 60 * 1000), 
+  wrap(async (req, res) => {
   const id = String(req.body.email || req.body.username || "").trim().toLowerCase().slice(0, 254);
   const password = String(req.body.password || "").slice(0, 100);
   const user = (await query("SELECT * FROM users WHERE username = $1", [id])).rows[0];
-  // Google-only accounts have no password, so they can never pass this check
+  
   const ok = await bcrypt.compare(password, (user && user.password_hash) || DUMMY_HASH);
   if (!user || !user.password_hash || !ok) return res.status(401).json({ error: "Wrong email or password" });
   res.json(signIn(user));
 }));
 
-// "Continue with Google": verify Google's ID token on the server, then find or create the account
-app.post("/api/auth/google", limiter(20, 15 * 60 * 1000), wrap(async (req, res) => {
-  if (!googleClient) return res.status(503).json({ error: "Google sign-in is not configured on the server" });
+app.post("/api/auth/google", 
+  limiter(20, 15 * 60 * 1000), 
+  wrap(async (req, res) => {
+  if (!googleClient) 
+    return res.status(503).json({ error: "Google sign-in is not configured on the server" });
   let payload;
   try {
     const ticket = await googleClient.verifyIdToken({ idToken: String(req.body.credential || ""), audience: GOOGLE_CLIENT_ID });
@@ -213,21 +252,23 @@ app.post("/api/auth/google", limiter(20, 15 * 60 * 1000), wrap(async (req, res) 
   } catch {
     return res.status(401).json({ error: "Google sign-in failed" });
   }
-  if (!payload || !payload.email || !payload.email_verified) return res.status(401).json({ error: "Your Google email is not verified" });
+  if (!payload || !payload.email || !payload.email_verified) 
+    return res.status(401).json({ error: "Your Google email is not verified" });
   const email = String(payload.email).toLowerCase();
   const gName = String(payload.name || payload.given_name || "").trim().slice(0, 60) || null;
-  const wantRole = req.body.role === "seller" ? "seller" : "customer"; // only used when the account is brand new
+  const wantRole = req.body.role === "seller" ? "seller" : "customer"; 
   let user = (await query("SELECT * FROM users WHERE username = $1", [email])).rows[0];
   if (!user) {
-    user = (await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, NULL, $3) RETURNING *", [email, gName, wantRole])).rows[0];
+    user = (await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, NULL, $3) RETURNING *", 
+      [email, gName, wantRole])).rows[0];
   } else if (!user.name && gName) {
     user = (await query("UPDATE users SET name = $1 WHERE id = $2 RETURNING *", [gName, user.id])).rows[0];
   }
-  if (user.role === "admin") return res.status(403).json({ error: "This account cannot sign in with Google" });
+  if (user.role === "admin") 
+    return res.status(403).json({ error: "This account cannot sign in with Google" });
   res.json(signIn(user));
 }));
 
-/* ---------- Pictures ---------- */
 app.get("/api/images/:id", wrap(async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1) return res.status(404).end();
@@ -235,20 +276,18 @@ app.get("/api/images/:id", wrap(async (req, res) => {
   if (!img) return res.status(404).end();
   res.set({
     "Content-Type": img.mime,
-    "Cache-Control": "public, max-age=31536000, immutable", // a picture never changes once saved
+    "Cache-Control": "public, max-age=31536000, immutable", 
     "Cross-Origin-Resource-Policy": "cross-origin",
   });
   res.send(img.data);
 }));
 
-/* ---------- Products ---------- */
-// Open http://localhost:4000/api/health to check that the server and database work and how many products are saved
+
 app.get("/api/health", wrap(async (req, res) => {
   const { rows } = await query("SELECT COUNT(*)::int AS products FROM products");
   res.json({ ok: true, productsInDatabase: rows[0].products });
 }));
 
-// The ids of built-in products (1-40) that the admin has deleted
 app.get("/api/hidden", wrap(async (req, res) => {
   const { rows } = await query("SELECT id FROM hidden_products ORDER BY id");
   res.set("Cache-Control", "no-store");
@@ -261,8 +300,10 @@ app.get("/api/products", wrap(async (req, res) => {
   res.json(rows.map(toProduct));
 }));
 
-// Seller (or admin): add a product with a picture
-app.post("/api/products", requireRole(["seller", "admin"]), upload.single("image"), wrap(async (req, res) => {
+app.post("/api/products", 
+  requireRole(["seller", "admin"]), 
+  upload.single("image"), 
+  wrap(async (req, res) => {
   const { name, category } = req.body;
   const price = Number(req.body.price);
   if (!name || !TYPES[category] || !(price > 0 && price < 1e7)) return res.status(400).json({ error: "Name, category and a valid price are required" });
@@ -278,7 +319,6 @@ app.post("/api/products", requireRole(["seller", "admin"]), upload.single("image
   res.status(201).json(toProduct(rows[0]));
 }));
 
-// Admin: change name, price or picture of ANY item (built-in items are saved to the database on first edit)
 app.put("/api/products/:id", requireRole(["admin"]), upload.single("image"), wrap(async (req, res) => {
   const id = Number(req.params.id);
   let p;
@@ -301,34 +341,45 @@ app.put("/api/products/:id", requireRole(["admin"]), upload.single("image"), wra
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
      ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, specs = EXCLUDED.specs, price = EXCLUDED.price,
        badge = EXCLUDED.badge, in_stock = EXCLUDED.in_stock, image = EXCLUDED.image`,
-    [id, p.category, sub, TYPES[p.category], String(p.sku || `PR-${id}`).slice(0, 30), String(p.name).slice(0, 120), String(p.specs || "").slice(0, 200),
-     price, String(p.badge || "In Stock").slice(0, 30), p.inStock !== false, JSON.stringify(Array.isArray(p.connectivity) ? p.connectivity.slice(0, 10) : []), image]
+    [
+      id, 
+      p.category, 
+      sub, TYPES[p.category], 
+      String(p.sku || `PR-${id}`).slice(0, 30), 
+      String(p.name).slice(0, 120), 
+      String(p.specs || "").slice(0, 200),
+     price, 
+     String(p.badge || "In Stock").slice(0, 30), 
+     p.inStock !== false, 
+     JSON.stringify(Array.isArray(p.connectivity) ? p.connectivity.slice(0, 10) : []), 
+     image
+    ]
   );
   res.json(toProduct(await getProduct(id)));
 }));
 
-// Admin: delete a product. Products added by sellers are removed completely. Built-in products
-// (ids 1-40, which live in the website code) are hidden instead, so they stay deleted after a refresh.
 app.delete("/api/products/:id", requireRole(["admin"]), wrap(async (req, res) => {
   const id = Number(req.params.id);
-  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Bad product id" });
+  if (!Number.isInteger(id) || id < 1) 
+    return res.status(400).json({ error: "Bad product id" });
   const old = await getProduct(id);
   await query("DELETE FROM products WHERE id = $1", [id]);
   if (id < 1000) await query("INSERT INTO hidden_products (id) VALUES ($1) ON CONFLICT DO NOTHING", [id]);
-  // remove the picture that belonged to this product, if no other product still uses it
+
   const m = old && /^\/api\/images\/(\d+)$/.exec(old.image || "");
   if (m) await query("DELETE FROM images WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM products WHERE image = $2)", [Number(m[1]), old.image]);
   res.json({ ok: true, id });
 }));
 
-/* ---------- Website content (admin) ---------- */
 app.get("/api/content", wrap(async (req, res) => {
   const { rows } = await query("SELECT k, v FROM site_content");
   const c = Object.fromEntries(rows.map((r) => [r.k, r.v]));
   res.json({ title: c.title || "", banner: c.banner || "" });
 }));
 
-app.put("/api/content", requireRole(["admin"]), wrap(async (req, res) => {
+app.put("/api/content", 
+  requireRole(["admin"]), 
+  wrap(async (req, res) => {
   const title = String(req.body.title || "").slice(0, 120);
   const banner = String(req.body.banner || "").slice(0, 300);
   for (const [k, v] of [["title", title], ["banner", banner]]) {
@@ -337,19 +388,19 @@ app.put("/api/content", requireRole(["admin"]), wrap(async (req, res) => {
   res.json({ title, banner });
 }));
 
-/* ---------- Errors ---------- */
 app.use((req, res) => res.status(404).json({ error: "Not found" }));
 app.use((err, req, res, next) => {
   if (err instanceof multer.MulterError) {
     return res.status(400).json({ error: err.code === "LIMIT_FILE_SIZE" ? "Picture is too large (max 5 MB)" : "Upload error" });
   }
-  if (err && /images are allowed/.test(err.message || "")) return res.status(400).json({ error: err.message });
-  if (err && err.type === "entity.parse.failed") return res.status(400).json({ error: "Bad request" });
+  if (err && /images are allowed/.test(err.message || "")) 
+    return res.status(400).json({ error: err.message });
+  if (err && err.type === "entity.parse.failed") 
+    return res.status(400).json({ error: "Bad request" });
   console.error(err);
   res.status(500).json({ error: "Server error" });
 });
 
-/* ---------- Start: create tables, keep product ids safe, sync the admin account with .env ---------- */
 async function ensureSchema() {
   await query(`CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
@@ -357,7 +408,7 @@ async function ensureSchema() {
     password_hash TEXT,
     role TEXT NOT NULL DEFAULT 'seller'
   )`);
-  // Google sign-in users have no password, so this column must allow empty values (safe to run every start)
+
   await query("ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL");
   await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS name TEXT");
   await query("ALTER TABLE users ALTER COLUMN role SET DEFAULT 'customer'");
@@ -371,17 +422,14 @@ async function ensureSchema() {
   await query("CREATE TABLE IF NOT EXISTS images (id SERIAL PRIMARY KEY, mime TEXT NOT NULL, data BYTEA NOT NULL)");
   await query("CREATE TABLE IF NOT EXISTS hidden_products (id INTEGER PRIMARY KEY)");
 
-  // New products must never reuse ids 1–40 (those belong to the built-in products in the website code).
   try {
     await query("SELECT setval(pg_get_serial_sequence('products','id'), GREATEST(1000, (SELECT COALESCE(MAX(id), 0) + 1 FROM products)), false)");
-    // Rescue seller/admin products that earlier took a low id, by giving them a safe one.
     await query("UPDATE products SET id = nextval(pg_get_serial_sequence('products','id')) WHERE seller_id IS NOT NULL AND id < 1000");
   } catch (e) {
     console.warn("Note: could not adjust product ids automatically:", e.message);
   }
 }
 
-// Pictures saved by earlier versions live in the "uploads" folder. Copy them into the database once.
 async function moveOldUploads() {
   try {
     const { rows } = await query("SELECT id, image FROM products WHERE image LIKE '/uploads/%'");
@@ -393,7 +441,6 @@ async function moveOldUploads() {
         const img = await query("INSERT INTO images (mime, data) VALUES ($1, $2) RETURNING id", [mime, buf]);
         await query("UPDATE products SET image = $1 WHERE id = $2", [`/api/images/${img.rows[0].id}`, r.id]);
       } catch {
-        /* the file is already gone: leave this product as it is */
       }
     }
   } catch (e) {
@@ -408,7 +455,6 @@ async function syncAdmin() {
      ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, role = 'admin'`,
     [ADMIN_USER, hash]
   );
-  // Any other admin account (for example an old "admin1906") is removed, so old passwords stop working.
   await query("UPDATE products SET seller_id = NULL WHERE seller_id IN (SELECT id FROM users WHERE role = 'admin' AND username <> $1)", [ADMIN_USER]);
   await query("DELETE FROM users WHERE role = 'admin' AND username <> $1", [ADMIN_USER]);
 }
