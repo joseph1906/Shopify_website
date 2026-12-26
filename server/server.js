@@ -3,6 +3,7 @@ require("dotenv").config();
 require("dns").setDefaultResultOrder("ipv4first"); // fixes the slow/failed DNS lookups on some networks
 
 const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const cors = require("cors");
 const { Pool } = require("pg");
@@ -42,21 +43,54 @@ const SUBS = ["routers", "mesh", "switches", "aps", "modems", "extenders"];
 const EXT = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" };
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const pool = new Pool({ connectionString: DATABASE_URL });
-const query = (text, params) => pool.query(text, params);
+/* ---------- Database connection (built for Neon, which sleeps when idle) ---------- */
+const pool = new Pool({
+  connectionString: DATABASE_URL,
+  max: 5,
+  idleTimeoutMillis: 10000, // close idle connections ourselves, before Neon does
+  connectionTimeoutMillis: 20000, // give a sleeping Neon database time to wake up
+  keepAlive: true,
+});
+// Neon drops connections when the database sleeps. Without this handler the error crashed the whole
+// server, and every product added by sellers looked like it had disappeared.
+pool.on("error", (e) => console.warn("Database connection dropped, it will reconnect:", e.message));
+process.on("unhandledRejection", (e) => console.error("Unhandled error:", e));
 
-/* ---------- Uploads ---------- */
-fs.mkdirSync("uploads", { recursive: true });
+const query = async (text, params) => {
+  try {
+    return await pool.query(text, params);
+  } catch (e) {
+    // a connection that Neon closed while it slept: try once more on a fresh connection
+    if (/terminated|ECONNRESET|EPIPE|ETIMEDOUT|timeout/i.test(`${e.code || ""} ${e.message}`)) return pool.query(text, params);
+    throw e;
+  }
+};
+
+/* ---------- Pictures: stored inside the database so they never disappear ---------- */
+fs.mkdirSync("uploads", { recursive: true }); // old pictures from earlier versions are still served from here
 const upload = multer({
-  storage: multer.diskStorage({
-    destination: "uploads",
-    // the file extension comes from the verified image type, never from the user's file name
-    filename: (req, file, cb) => cb(null, `${Date.now()}-${Math.round(Math.random() * 1e9)}${EXT[file.mimetype]}`),
-  }),
+  storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024, files: 1 },
   fileFilter: (req, file, cb) =>
     EXT[file.mimetype] ? cb(null, true) : cb(new Error("Only PNG, JPG, WEBP or GIF images are allowed")),
 });
+
+// Checks the real file contents (not just the name the browser sent)
+const sniff = (b) => {
+  if (!b || b.length < 12) return null;
+  if (b[0] === 0x89 && b.subarray(1, 4).toString() === "PNG") return "image/png";
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b.subarray(0, 3).toString() === "GIF") return "image/gif";
+  if (b.subarray(0, 4).toString() === "RIFF" && b.subarray(8, 12).toString() === "WEBP") return "image/webp";
+  return null;
+};
+
+async function saveImage(file) {
+  const mime = sniff(file.buffer);
+  if (!mime) return null;
+  const { rows } = await query("INSERT INTO images (mime, data) VALUES ($1, $2) RETURNING id", [mime, file.buffer]);
+  return `/api/images/${rows[0].id}`;
+}
 
 /* ---------- App ---------- */
 const app = express();
@@ -138,17 +172,19 @@ const toProduct = (r) => ({
 });
 const getProduct = async (id) => (await query("SELECT * FROM products WHERE id = $1", [id])).rows[0];
 
-// Seller sign-up with email + password. The email is stored in the "username" column.
+// Sign-up with email + password. The email is stored in the "username" column.
 app.post("/api/register", limiter(10, 15 * 60 * 1000), wrap(async (req, res) => {
   const email = String(req.body.email || "").trim().toLowerCase();
   const password = String(req.body.password || "");
   const name = String(req.body.name || "").trim().replace(/\s+/g, " ").slice(0, 60);
+  // people choose "customer" or "seller" when they sign up; only sellers (and the admin) can add products
+  const role = req.body.accountType === "seller" ? "seller" : "customer";
   if (!name) return res.status(400).json({ error: "Please enter your name" });
   if (!EMAIL_RE.test(email) || email.length > 254) return res.status(400).json({ error: "Please enter a valid email address" });
   if (password.length < 8 || password.length > 100) return res.status(400).json({ error: "Password must be 8–100 characters" });
   try {
-    // anyone who registers here is always a seller; admin accounts can never be created from the website
-    await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, $3, 'seller')", [email, name, await bcrypt.hash(password, 12)]);
+    // admin accounts can never be created from the website
+    await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, $3, $4)", [email, name, await bcrypt.hash(password, 12), role]);
   } catch (e) {
     if (e.code === "23505") return res.status(409).json({ error: "An account with that email already exists" });
     throw e;
@@ -167,7 +203,7 @@ app.post("/api/login", limiter(10, 15 * 60 * 1000), wrap(async (req, res) => {
   res.json(signIn(user));
 }));
 
-// "Continue with Google": verify Google's ID token on the server, then find or create the seller account
+// "Continue with Google": verify Google's ID token on the server, then find or create the account
 app.post("/api/auth/google", limiter(20, 15 * 60 * 1000), wrap(async (req, res) => {
   if (!googleClient) return res.status(503).json({ error: "Google sign-in is not configured on the server" });
   let payload;
@@ -180,19 +216,48 @@ app.post("/api/auth/google", limiter(20, 15 * 60 * 1000), wrap(async (req, res) 
   if (!payload || !payload.email || !payload.email_verified) return res.status(401).json({ error: "Your Google email is not verified" });
   const email = String(payload.email).toLowerCase();
   const gName = String(payload.name || payload.given_name || "").trim().slice(0, 60) || null;
+  const wantRole = req.body.role === "seller" ? "seller" : "customer"; // only used when the account is brand new
   let user = (await query("SELECT * FROM users WHERE username = $1", [email])).rows[0];
   if (!user) {
-    user = (await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, NULL, 'seller') RETURNING *", [email, gName])).rows[0];
+    user = (await query("INSERT INTO users (username, name, password_hash, role) VALUES ($1, $2, NULL, $3) RETURNING *", [email, gName, wantRole])).rows[0];
   } else if (!user.name && gName) {
     user = (await query("UPDATE users SET name = $1 WHERE id = $2 RETURNING *", [gName, user.id])).rows[0];
   }
-  if (user.role !== "seller") return res.status(403).json({ error: "This account cannot sign in with Google" });
+  if (user.role === "admin") return res.status(403).json({ error: "This account cannot sign in with Google" });
   res.json(signIn(user));
 }));
 
+/* ---------- Pictures ---------- */
+app.get("/api/images/:id", wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(404).end();
+  const img = (await query("SELECT mime, data FROM images WHERE id = $1", [id])).rows[0];
+  if (!img) return res.status(404).end();
+  res.set({
+    "Content-Type": img.mime,
+    "Cache-Control": "public, max-age=31536000, immutable", // a picture never changes once saved
+    "Cross-Origin-Resource-Policy": "cross-origin",
+  });
+  res.send(img.data);
+}));
+
 /* ---------- Products ---------- */
+// Open http://localhost:4000/api/health to check that the server and database work and how many products are saved
+app.get("/api/health", wrap(async (req, res) => {
+  const { rows } = await query("SELECT COUNT(*)::int AS products FROM products");
+  res.json({ ok: true, productsInDatabase: rows[0].products });
+}));
+
+// The ids of built-in products (1-40) that the admin has deleted
+app.get("/api/hidden", wrap(async (req, res) => {
+  const { rows } = await query("SELECT id FROM hidden_products ORDER BY id");
+  res.set("Cache-Control", "no-store");
+  res.json(rows.map((r) => r.id));
+}));
+
 app.get("/api/products", wrap(async (req, res) => {
   const { rows } = await query("SELECT * FROM products ORDER BY id");
+  res.set("Cache-Control", "no-store");
   res.json(rows.map(toProduct));
 }));
 
@@ -202,11 +267,13 @@ app.post("/api/products", requireRole(["seller", "admin"]), upload.single("image
   const price = Number(req.body.price);
   if (!name || !TYPES[category] || !(price > 0 && price < 1e7)) return res.status(400).json({ error: "Name, category and a valid price are required" });
   if (!req.file) return res.status(400).json({ error: "A picture is required (PNG, JPG, WEBP or GIF, max 5 MB)" });
+  const image = await saveImage(req.file);
+  if (!image) return res.status(400).json({ error: "That file is not a valid PNG, JPG, WEBP or GIF image" });
   const sub = category === "networking" && SUBS.includes(req.body.sub) ? req.body.sub : null;
   const sku = `${category.slice(0, 2).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
   const { rows } = await query(
     "INSERT INTO products (category, sub, type, sku, name, specs, price, badge, in_stock, connectivity, image, seller_id) VALUES ($1,$2,$3,$4,$5,$6,$7,'New Drop',TRUE,'[]',$8,$9) RETURNING *",
-    [category, sub, TYPES[category], sku, String(name).slice(0, 120), String(req.body.specs || "").slice(0, 200), price, `/uploads/${req.file.filename}`, req.user.id]
+    [category, sub, TYPES[category], sku, String(name).slice(0, 120), String(req.body.specs || "").slice(0, 200), price, image, req.user.id]
   );
   res.status(201).json(toProduct(rows[0]));
 }));
@@ -220,8 +287,14 @@ app.put("/api/products/:id", requireRole(["admin"]), upload.single("image"), wra
   if (!Number.isInteger(id) || id < 1 || !p.name || !(price > 0 && price < 1e7) || !TYPES[p.category]) {
     return res.status(400).json({ error: "Name, category and a valid price are required" });
   }
-  let image = req.file ? `/uploads/${req.file.filename}` : p.image || null;
-  if (image && !/^(\/uploads\/[\w.-]+|https?:\/\/[^\s"'<>]+)$/.test(image)) return res.status(400).json({ error: "Bad image address" });
+  let image = p.image || null;
+  if (req.file) {
+    image = await saveImage(req.file);
+    if (!image) return res.status(400).json({ error: "That file is not a valid PNG, JPG, WEBP or GIF image" });
+  }
+  if (image && !/^(\/uploads\/[\w.-]+|\/api\/images\/\d+|https?:\/\/[^\s"'<>]+)$/.test(image)) {
+    return res.status(400).json({ error: "Bad image address" });
+  }
   const sub = p.category === "networking" && SUBS.includes(p.sub) ? p.sub : null;
   await query(
     `INSERT INTO products (id, category, sub, type, sku, name, specs, price, badge, in_stock, connectivity, image)
@@ -232,6 +305,20 @@ app.put("/api/products/:id", requireRole(["admin"]), upload.single("image"), wra
      price, String(p.badge || "In Stock").slice(0, 30), p.inStock !== false, JSON.stringify(Array.isArray(p.connectivity) ? p.connectivity.slice(0, 10) : []), image]
   );
   res.json(toProduct(await getProduct(id)));
+}));
+
+// Admin: delete a product. Products added by sellers are removed completely. Built-in products
+// (ids 1-40, which live in the website code) are hidden instead, so they stay deleted after a refresh.
+app.delete("/api/products/:id", requireRole(["admin"]), wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1) return res.status(400).json({ error: "Bad product id" });
+  const old = await getProduct(id);
+  await query("DELETE FROM products WHERE id = $1", [id]);
+  if (id < 1000) await query("INSERT INTO hidden_products (id) VALUES ($1) ON CONFLICT DO NOTHING", [id]);
+  // remove the picture that belonged to this product, if no other product still uses it
+  const m = old && /^\/api\/images\/(\d+)$/.exec(old.image || "");
+  if (m) await query("DELETE FROM images WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM products WHERE image = $2)", [Number(m[1]), old.image]);
+  res.json({ ok: true, id });
 }));
 
 /* ---------- Website content (admin) ---------- */
@@ -262,7 +349,7 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: "Server error" });
 });
 
-/* ---------- Start: create tables, then sync the admin account with .env ---------- */
+/* ---------- Start: create tables, keep product ids safe, sync the admin account with .env ---------- */
 async function ensureSchema() {
   await query(`CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
@@ -273,6 +360,7 @@ async function ensureSchema() {
   // Google sign-in users have no password, so this column must allow empty values (safe to run every start)
   await query("ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL");
   await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS name TEXT");
+  await query("ALTER TABLE users ALTER COLUMN role SET DEFAULT 'customer'");
   await query(`CREATE TABLE IF NOT EXISTS products (
     id INTEGER GENERATED BY DEFAULT AS IDENTITY (START WITH 1000) PRIMARY KEY,
     category TEXT NOT NULL, sub TEXT, type TEXT, sku TEXT, name TEXT NOT NULL, specs TEXT,
@@ -280,6 +368,37 @@ async function ensureSchema() {
     connectivity JSONB DEFAULT '[]', image TEXT, seller_id INTEGER REFERENCES users(id)
   )`);
   await query("CREATE TABLE IF NOT EXISTS site_content (k TEXT PRIMARY KEY, v TEXT)");
+  await query("CREATE TABLE IF NOT EXISTS images (id SERIAL PRIMARY KEY, mime TEXT NOT NULL, data BYTEA NOT NULL)");
+  await query("CREATE TABLE IF NOT EXISTS hidden_products (id INTEGER PRIMARY KEY)");
+
+  // New products must never reuse ids 1–40 (those belong to the built-in products in the website code).
+  try {
+    await query("SELECT setval(pg_get_serial_sequence('products','id'), GREATEST(1000, (SELECT COALESCE(MAX(id), 0) + 1 FROM products)), false)");
+    // Rescue seller/admin products that earlier took a low id, by giving them a safe one.
+    await query("UPDATE products SET id = nextval(pg_get_serial_sequence('products','id')) WHERE seller_id IS NOT NULL AND id < 1000");
+  } catch (e) {
+    console.warn("Note: could not adjust product ids automatically:", e.message);
+  }
+}
+
+// Pictures saved by earlier versions live in the "uploads" folder. Copy them into the database once.
+async function moveOldUploads() {
+  try {
+    const { rows } = await query("SELECT id, image FROM products WHERE image LIKE '/uploads/%'");
+    for (const r of rows) {
+      try {
+        const buf = fs.readFileSync(path.join("uploads", path.basename(r.image)));
+        const mime = sniff(buf);
+        if (!mime) continue;
+        const img = await query("INSERT INTO images (mime, data) VALUES ($1, $2) RETURNING id", [mime, buf]);
+        await query("UPDATE products SET image = $1 WHERE id = $2", [`/api/images/${img.rows[0].id}`, r.id]);
+      } catch {
+        /* the file is already gone: leave this product as it is */
+      }
+    }
+  } catch (e) {
+    console.warn("Note: could not move old pictures:", e.message);
+  }
 }
 
 async function syncAdmin() {
@@ -301,6 +420,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     try {
       await ensureSchema();
       await syncAdmin();
+      await moveOldUploads();
       break;
     } catch (e) {
       if (attempt >= 6) throw e;

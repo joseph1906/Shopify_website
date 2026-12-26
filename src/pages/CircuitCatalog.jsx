@@ -91,12 +91,27 @@ const SORTS = {
 
 const fmt = (n) => `$${n.toFixed(2)}`;
 
+// Everything a shopper might type to find a product: name, model number, type, specs, category
+const searchText = (p) =>
+  [
+    p.name,
+    p.sku,
+    p.type,
+    p.specs,
+    CATEGORIES.find((c) => c.id === p.category)?.label,
+    NETWORK_TYPES.find((t) => t.id === p.sub)?.label,
+    ...(p.connectivity || []),
+  ]
+    .join(" ")
+    .toLowerCase();
+
 /* ---------- Backend (Node + Postgres) ---------- */
 const API = "http://localhost:4000"; // change this when you deploy the backend
 // Your Google OAuth Client ID. Put VITE_GOOGLE_CLIENT_ID=... in the .env file of this React project
 // (or paste the ID between the quotes below), then restart "npm run dev".
 const GOOGLE_CLIENT_ID = "914930044066-i6tn8curngnpnt7591vm6oa327r85iib.apps.googleusercontent.com";
-const imgUrl = (u) => (u && u.startsWith("/uploads") ? API + u : u);
+// Pictures saved by the server (from /uploads or from the database) need the server address in front
+const imgUrl = (u) => (u && (u.startsWith("/uploads") || u.startsWith("/api/images")) ? API + u : u);
 const SELL_CATEGORIES = CATEGORIES.filter((c) => c.id !== "all");
 // Shows the person's name (never their email address)
 const displayName = (u) => u.name || (u.username.includes("@") ? u.username.split("@")[0] : u.username);
@@ -467,8 +482,14 @@ function GoogleButton({ onCredential, onError }) {
   return <div ref={ref} className="google-slot" />;
 }
 
-function LoginModal({ onClose, onAuth }) {
+function LoginModal({ onClose, onAuth, intent }) {
   const [mode, setMode] = useState("login");
+  const [accountType, setAccountType] = useState(intent === "sell" ? "seller" : "customer");
+  const roleRef = useRef("customer");
+  // keep the Google button (which only sets itself up once) aware of the chosen account type
+  useEffect(() => {
+    roleRef.current = mode === "register" ? accountType : "customer";
+  }, [mode, accountType]);
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -480,7 +501,7 @@ function LoginModal({ onClose, onAuth }) {
     setBusy(true);
     setError("");
     try {
-      const body = { email, password, ...(mode === "register" && { name }) };
+      const body = { email, password, ...(mode === "register" && { name, accountType }) };
       if (mode === "register") await api("/api/register", { method: "POST", body });
       onAuth(await api("/api/login", { method: "POST", body }));
     } catch (err) {
@@ -493,7 +514,7 @@ function LoginModal({ onClose, onAuth }) {
   const google = async (credential) => {
     setError("");
     try {
-      onAuth(await api("/api/auth/google", { method: "POST", body: { credential } }));
+      onAuth(await api("/api/auth/google", { method: "POST", body: { credential, role: roleRef.current } }));
     } catch (err) {
       setError(err.message);
     }
@@ -513,6 +534,21 @@ function LoginModal({ onClose, onAuth }) {
             <span className="mono muted">YOUR NAME</span>
             <input autoComplete="name" placeholder="Jane Doe" maxLength={60} value={name} onChange={(e) => setName(e.target.value)} required />
           </label>
+        )}
+        {mode === "register" && (
+          <div className="field">
+            <span className="mono muted">I WANT TO</span>
+            <div className="opts">
+              {[["customer", "Buy products"], ["seller", "Sell products"]].map(([id, label]) => (
+                <button type="button" key={id} className={`opt ${accountType === id ? "opt-active" : ""}`} onClick={() => setAccountType(id)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <p className="mono muted type-hint">
+              {accountType === "seller" ? "Seller accounts can add products to the store." : "Customer accounts can browse and buy. They cannot add products."}
+            </p>
+          </div>
         )}
         <label className="field">
           <span className="mono muted">{mode === "login" ? "EMAIL OR USERNAME" : "EMAIL"}</span>
@@ -554,7 +590,7 @@ function LoginModal({ onClose, onAuth }) {
   );
 }
 
-function SellModal({ token, onClose, onAdded, onLogout }) {
+function SellModal({ token, onClose, onAdded, onLogout, title = "Sell a product" }) {
   const blank = { name: "", category: "smartphones", sub: "routers", price: "", specs: "" };
   const [f, setF] = useState(blank);
   const [file, setFile] = useState(null);
@@ -605,7 +641,7 @@ function SellModal({ token, onClose, onAdded, onLogout }) {
     );
 
   return (
-    <Modal title="Sell a product" onClose={onClose}>
+    <Modal title={title} onClose={onClose}>
       <form className="form" onSubmit={submit}>
         <label className="field">
           <span className="mono muted">PRODUCT NAME</span>
@@ -661,7 +697,8 @@ function SellModal({ token, onClose, onAdded, onLogout }) {
   );
 }
 
-function AdminRow({ product, token, onSaved }) {
+function AdminRow({ product, token, onSaved, onDeleted }) {
+  const [confirming, setConfirming] = useState(false);
   const [name, setName] = useState(product.name);
   const [price, setPrice] = useState(product.price);
   const [file, setFile] = useState(null);
@@ -678,6 +715,22 @@ function AdminRow({ product, token, onSaved }) {
       setFile(null);
       setMsg("Saved ✓");
     } catch (e) {
+      setMsg(e.message);
+    }
+  };
+
+  // two clicks to delete: the first asks "Are you sure?", the second deletes
+  const askDelete = async () => {
+    if (!confirming) {
+      setConfirming(true);
+      setTimeout(() => setConfirming(false), 4000);
+      return;
+    }
+    try {
+      await api(`/api/products/${product.id}`, { token, method: "DELETE" });
+      onDeleted(product.id);
+    } catch (e) {
+      setConfirming(false);
       setMsg(e.message);
     }
   };
@@ -699,12 +752,15 @@ function AdminRow({ product, token, onSaved }) {
       <button className="btn-main" disabled={!dirty} onClick={save}>
         Save
       </button>
+      <button className={`btn-main btn-danger ${confirming ? "btn-danger-on" : ""}`} onClick={askDelete}>
+        {confirming ? "Sure?" : "Delete"}
+      </button>
       {msg && <span className="mono muted admin-msg">{msg}</span>}
     </div>
   );
 }
 
-function AdminPage({ auth, products, content, onBack, onLogout, onSaved, onContent }) {
+function AdminPage({ auth, products, content, onBack, onAddProduct, onSaved, onDeleted, onContent }) {
   const token = auth.token;
   const [title, setTitle] = useState(content.title || "");
   const [banner, setBanner] = useState(content.banner || "");
@@ -728,12 +784,6 @@ function AdminPage({ auth, products, content, onBack, onLogout, onSaved, onConte
         <button className="tab" onClick={onBack}>
           ← Back to store
         </button>
-        <div className="admin-who">
-          <span className="mono muted">{displayName(auth.user)}</span>
-          <button className="btn-main" onClick={onLogout}>
-            Log out
-          </button>
-        </div>
       </div>
       <p className="mono muted crumbs">ADMIN / DASHBOARD</p>
       <h1>Admin dashboard</h1>
@@ -747,6 +797,9 @@ function AdminPage({ auth, products, content, onBack, onLogout, onSaved, onConte
           <span className="mono muted">ADDED BY SELLERS</span>
           <strong>{fromSellers}</strong>
         </div>
+        <button className="btn-main stat-add" onClick={onAddProduct}>
+          + Add a product
+        </button>
       </div>
 
       <div className="admin-grid">
@@ -775,7 +828,7 @@ function AdminPage({ auth, products, content, onBack, onLogout, onSaved, onConte
           <input className="admin-search" placeholder="Search by name or SKU" value={q} onChange={(e) => setQ(e.target.value)} />
           <div className="admin-list">
             {list.map((p) => (
-              <AdminRow key={p.id} product={p} token={token} onSaved={onSaved} />
+              <AdminRow key={p.id} product={p} token={token} onSaved={onSaved} onDeleted={onDeleted} />
             ))}
           </div>
         </section>
@@ -863,14 +916,31 @@ export default function CircuitCatalog() {
   const [priceIds, setPriceIds] = useState([]);
   const [connect, setConnect] = useState([]);
   const [sort, setSort] = useState("featured");
+  const [query, setQuery] = useState("");
   const [cart, setCart] = useState([]); // [{ id, qty }]
   const [bagOpen, setBagOpen] = useState(false);
   const [selectedId, setSelectedId] = useState(null);
   const scrollY = useRef(0);
 
   /* ----- Backend data, login, seller & admin ----- */
-  const [dbProducts, setDbProducts] = useState([]);
+  const [dbProducts, setDbProducts] = useState(() => {
+    try {
+      const cached = JSON.parse(localStorage.getItem("circuit_products"));
+      return Array.isArray(cached) ? cached : [];
+    } catch {
+      return []; // no saved copy yet
+    }
+  });
   const [content, setContent] = useState({ title: "", banner: "" });
+  // ids of built-in products the admin has deleted
+  const [hiddenIds, setHiddenIds] = useState(() => {
+    try {
+      const cached = JSON.parse(localStorage.getItem("circuit_hidden"));
+      return Array.isArray(cached) ? cached : [];
+    } catch {
+      return [];
+    }
+  });
   const [auth, setAuth] = useState(() => {
     try {
       const a = JSON.parse(localStorage.getItem("circuit_auth"));
@@ -886,17 +956,42 @@ export default function CircuitCatalog() {
     setTimeout(() => setToast(""), 3000);
   };
   const withImg = (p) => ({ ...p, image: imgUrl(p.image) });
+  // Built-in products come from this file. Products added by sellers come from the database and
+  // are shown first, newest on top. If the admin edits a built-in product, that edit replaces it.
   const products = useMemo(() => {
-    const m = new Map(PRODUCTS.map((p) => [p.id, p]));
-    dbProducts.forEach((p) => m.set(p.id, p)); // database items add to / override the built-in list
-    return [...m.values()];
-  }, [dbProducts]);
+    const builtIn = new Map(PRODUCTS.map((p) => [p.id, p]));
+    const added = [];
+    dbProducts.forEach((p) => (builtIn.has(p.id) ? builtIn.set(p.id, p) : added.push(p)));
+    added.sort((a, b) => b.id - a.id);
+    return [...added, ...builtIn.values()].filter((p) => !hiddenIds.includes(p.id));
+  }, [dbProducts, hiddenIds]);
   const selected = products.find((p) => p.id === selectedId);
 
+  // Products added by sellers live in the database. This browser also keeps a copy of the last list it
+  // received, so they appear straight away, and the page keeps retrying if the server is slow to answer.
   useEffect(() => {
-    api("/api/products").then((rows) => setDbProducts(rows.map(withImg))).catch(() => {});
+    let cancelled = false;
+    const load = (attempt = 1) =>
+      api("/api/products")
+        .then((rows) => !cancelled && setDbProducts(rows.map(withImg)))
+        .catch(() => {
+          if (!cancelled && attempt < 6) setTimeout(() => load(attempt + 1), 3000 * attempt);
+        });
+    load();
+    api("/api/hidden").then((ids) => !cancelled && setHiddenIds(ids)).catch(() => {});
     api("/api/content").then(setContent).catch(() => {});
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, []);  
+  useEffect(() => {
+    try {
+      localStorage.setItem("circuit_products", JSON.stringify(dbProducts));
+      localStorage.setItem("circuit_hidden", JSON.stringify(hiddenIds));
+    } catch {
+      /* storage full or blocked */
+    }
+  }, [dbProducts, hiddenIds]);
   useEffect(() => {
     if (auth) localStorage.setItem("circuit_auth", JSON.stringify(auth));
     else localStorage.removeItem("circuit_auth");
@@ -931,6 +1026,12 @@ export default function CircuitCatalog() {
   }, []);  
 
   const upsertProduct = (p) => setDbProducts((list) => [...list.filter((x) => x.id !== p.id), withImg(p)]);
+  const removeProduct = (id) => {
+    setDbProducts((list) => list.filter((x) => x.id !== id));
+    if (id < 1000) setHiddenIds((h) => (h.includes(id) ? h : [...h, id]));
+    setCart((c) => c.filter((i) => i.id !== id));
+    showToast("Product deleted");
+  };
   const sellClick = () => setModal(auth ? "sell" : "login-sell");
   const logout = () => {
     setAuth(null);
@@ -982,6 +1083,7 @@ export default function CircuitCatalog() {
   };
 
   const clearAll = () => {
+    setQuery("");
     setInStockOnly(false);
     setPreorder(false);
     setPriceIds([]);
@@ -995,7 +1097,9 @@ export default function CircuitCatalog() {
 
   const visible = useMemo(() => {
     const ranges = PRICE_RANGES.filter((r) => priceIds.includes(r.id));
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean); // every word typed must match
     return products.filter((p) => {
+      if (words.length && !words.every((w) => searchText(p).includes(w))) return false;
       if (category !== "all" && p.category !== category) return false;
       if (category === "networking" && netType !== "all" && p.sub !== netType) return false;
       if (inStockOnly && !p.inStock) return false;
@@ -1004,7 +1108,7 @@ export default function CircuitCatalog() {
       if (connect.length && !connect.some((c) => p.connectivity.includes(c))) return false;
       return true;
     }).sort(SORTS[sort].fn);
-  }, [products, category, netType, inStockOnly, preorder, priceIds, connect, sort]);
+  }, [products, query, category, netType, inStockOnly, preorder, priceIds, connect, sort]);
 
   const chips = [
     inStockOnly && { key: "stock", label: "In Stock Only", remove: () => setInStockOnly(false) },
@@ -1028,9 +1132,11 @@ export default function CircuitCatalog() {
               Admin
             </button>
           )}
-          <button className="bar-btn" onClick={sellClick}>
-            Sell
-          </button>
+          {(!auth || auth.user.role === "seller") && (
+            <button className="bar-btn" onClick={sellClick}>
+              Sell
+            </button>
+          )}
           {auth ? (
             <>
               <span className="who">
@@ -1064,6 +1170,7 @@ export default function CircuitCatalog() {
       />
       {modal?.startsWith("login") && (
         <LoginModal
+          intent={modal === "login-sell" ? "sell" : ""}
           onClose={() => setModal(null)}
           onAuth={(data) => {
             setAuth(data);
@@ -1071,14 +1178,23 @@ export default function CircuitCatalog() {
             if (data.user.role === "admin") {
               setModal(null);
               goAdmin(); // admins land on their own page
+            } else if (modal === "login-sell" && data.user.role !== "seller") {
+              setModal(null);
+              showToast("Only seller accounts can sell. Create a seller account to add products.");
             } else {
               setModal(modal === "login-sell" ? "sell" : null);
             }
           }}
         />
       )}
-      {modal === "sell" && auth && (
-        <SellModal token={auth.token} onClose={() => setModal(null)} onAdded={upsertProduct} onLogout={logout} />
+      {modal === "sell" && auth && (auth.user.role === "seller" || isAdmin) && (
+        <SellModal
+          title={isAdmin ? "Add a product" : "Sell a product"}
+          token={auth.token}
+          onClose={() => setModal(null)}
+          onAdded={upsertProduct}
+          onLogout={logout}
+        />
       )}
       {adminRoute ? (
         isAdmin ? (
@@ -1087,7 +1203,8 @@ export default function CircuitCatalog() {
             products={products}
             content={content}
             onBack={leaveAdmin}
-            onLogout={logout}
+            onAddProduct={() => setModal("sell")}
+            onDeleted={removeProduct}
             onSaved={upsertProduct}
             onContent={setContent}
           />
@@ -1120,6 +1237,28 @@ export default function CircuitCatalog() {
               ))}
             </select>
           </div>
+        </div>
+
+        <div className="search">
+          <svg className="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <path d="M20 20l-3.5-3.5" />
+          </svg>
+          <input
+            type="text"
+            inputMode="search"
+            autoComplete="off"
+            placeholder="Search devices, brands, model numbers…"
+            aria-label="Search products"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+          />
+          {query && (
+            <button className="search-clear" onClick={() => setQuery("")} aria-label="Clear search">
+              ✕
+            </button>
+          )}
         </div>
 
         <div className="tabs">
@@ -1219,7 +1358,7 @@ export default function CircuitCatalog() {
               </div>
             ) : (
               <div className="empty">
-                <p>No devices match these filters.</p>
+                <p>{query.trim() ? `No devices match “${query.trim()}”.` : "No devices match these filters."}</p>
                 <button className="btn-main" onClick={clearAll}>
                   Clear all filters
                 </button>
@@ -1261,6 +1400,13 @@ h1{font-size:44px;line-height:1.1;font-weight:600;letter-spacing:-.02em;margin:0
 .tab-sub{padding:7px 14px;font-size:13px;background:#000}
 .tab:hover{border-color:#fff}
 .tab-active{background:#fff;color:#000;border-color:#fff}
+.search{position:relative;width:min(420px,100%);margin:24px auto 0}
+.search input{width:100%;height:44px;background:#111;border:1px solid #2a2a2a;border-radius:999px;color:#f2f2f2;padding:0 48px;font:15px 'Outfit',sans-serif}
+.search input::placeholder{color:#888}
+.search input:focus{border-color:#fff;outline:none}
+.search-icon{position:absolute;left:18px;top:50%;transform:translateY(-50%);color:#888;pointer-events:none}
+.search-clear{position:absolute;right:14px;top:50%;transform:translateY(-50%);width:28px;height:28px;border:0;border-radius:50%;background:#1c1c1c;color:#f2f2f2;font-size:12px;cursor:pointer}
+.search-clear:hover{background:#333}
 .rule{border:0;border-top:1px solid #2a2a2a;margin:28px 0}
 
 .layout{display:grid;grid-template-columns:284px 1fr;gap:32px;align-items:start}
@@ -1403,6 +1549,10 @@ h1{font-size:44px;line-height:1.1;font-weight:600;letter-spacing:-.02em;margin:0
 .form-error{color:#ff8a80;font-size:14px;margin:0}
 .form-switch{align-self:center}
 .btn-main:disabled{opacity:.4;cursor:not-allowed}
+.btn-danger{background:#000;color:#ff8a80;border:1px solid #7a3b3b}
+.btn-danger:hover{background:#2a1212}
+.btn-danger-on{background:#ff8a80;color:#000;border-color:#ff8a80}
+.btn-danger-on:hover{background:#ff6f64}
 .file-btn{display:inline-flex;align-items:center;justify-content:center;border:1px dashed #555;border-radius:10px;padding:10px 14px;font:500 13px 'Outfit',sans-serif;cursor:pointer;color:#f2f2f2;text-align:center}
 .file-btn:hover{border-color:#fff}
 .sell-preview{width:100%;max-height:220px;object-fit:cover;border-radius:12px;margin-top:4px}
@@ -1410,19 +1560,19 @@ h1{font-size:44px;line-height:1.1;font-weight:600;letter-spacing:-.02em;margin:0
 .admin-actions{display:flex;align-items:center;gap:14px}
 .admin-search{width:100%;margin-bottom:12px}
 .admin-list{display:flex;flex-direction:column}
-.admin-row{display:grid;grid-template-columns:72px minmax(0,1fr) 110px auto auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #2a2a2a}
+.admin-row{display:grid;grid-template-columns:72px minmax(0,1fr) 110px auto auto auto;gap:12px;align-items:center;padding:12px 0;border-top:1px solid #2a2a2a}
 .admin-main{display:flex;flex-direction:column;gap:6px;min-width:0}
 .admin-main .mono{font-size:11px}
 .admin-msg{grid-column:2/-1;font-size:12px}
 
-.admin-who{display:flex;align-items:center;gap:14px;min-width:0}
-.admin-who .mono{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .admin-grid{display:grid;gap:24px;margin-top:24px}
 .admin-h.first{margin-top:0}
 .stats{display:flex;flex-wrap:wrap;gap:16px;margin-top:24px}
 .stat{background:#111;border:1px solid #2a2a2a;border-radius:18px;padding:18px 24px;display:flex;flex-direction:column;gap:8px;min-width:200px}
 .stat .mono{font-size:11px;letter-spacing:.06em}
 .stat strong{font-size:32px;font-weight:600}
+.stat-add{margin-left:auto;align-self:center;padding:14px 22px;border-radius:999px}
+.type-hint{font-size:11px;margin:0;line-height:1.5}
 .gate{max-width:480px;margin:80px auto;text-align:center;display:flex;flex-direction:column;align-items:center;gap:16px}
 
 .google-slot{display:flex;justify-content:center;min-height:44px}
