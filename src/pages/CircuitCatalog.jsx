@@ -354,7 +354,7 @@ function ProductDetail({ product, categoryLabel, onBack, onAdd }) {
   );
 }
 
-function Bag({ open, items, onClose, onQty, onRemove, onClear }) {
+function Bag({ open, items, onClose, onQty, onRemove, onClear, onCheckout }) {
   const count = items.reduce((n, i) => n + i.qty, 0);
   const subtotal = items.reduce((s, i) => s + i.product.price * i.qty, 0);
   const toFree = Math.max(0, 99 - subtotal);
@@ -416,7 +416,9 @@ function Bag({ open, items, onClose, onQty, onRemove, onClear }) {
               <p className="mono muted bag-note">
                 {toFree > 0 ? `Add ${fmt(toFree)} more for free express shipping` : "You get free express shipping"}
               </p>
-              <button className="btn-main btn-wide">Checkout</button>
+              <button className="btn-main btn-wide" onClick={onCheckout}>
+                Checkout
+              </button>
               <button className="link bag-clear" onClick={onClear}>
                 Clear bag
               </button>
@@ -823,6 +825,8 @@ function AdminPage({ auth, products, content, onBack, onAddProduct, onSaved, onD
           </div>
         </section>
 
+        <AdminOrders token={token} />
+
         <section className="panel">
           <h2 className="admin-h first">Products ({list.length})</h2>
           <input className="admin-search" placeholder="Search by name or SKU" value={q} onChange={(e) => setQ(e.target.value)} />
@@ -855,6 +859,255 @@ function AdminGate({ loggedIn, onLogin, onBack }) {
         </button>
       </div>
     </main>
+  );
+}
+
+/* ---------- Checkout & orders ---------- */
+const PAYMENTS = [
+  ["cash", "Cash on delivery", "Pay the delivery person when your order arrives."],
+  ["mobile_money", "Mobile money on delivery", "Pay with mobile money when your order arrives."],
+];
+const FREE_SHIPPING_FROM = 99;
+const SHIPPING_FEE = 9.99;
+const ORDER_STATUSES = ["placed", "confirmed", "shipped", "delivered", "cancelled"];
+const statusClass = (s) => (s === "delivered" || s === "shipped" ? "pill-green" : s === "cancelled" ? "pill-red" : "pill-light");
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+
+function CheckoutModal({ items, user, token, onClose, onPlaced }) {
+  const [step, setStep] = useState(1);
+  const [d, setD] = useState({ name: displayName(user), phone: "", address: "", city: "", note: "" });
+  const [payment, setPayment] = useState("cash");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [order, setOrder] = useState(null);
+  const set = (k) => (e) => setD({ ...d, [k]: e.target.value });
+  const subtotal = items.reduce((s, i) => s + i.product.price * i.qty, 0);
+  const shipping = subtotal >= FREE_SHIPPING_FROM ? 0 : SHIPPING_FEE;
+
+  const place = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const body = {
+        items: items.map(({ id, qty, product: p }) => ({ id, qty, name: p.name, sku: p.sku, price: p.price })),
+        delivery: d,
+        payment,
+      };
+      setOrder(await api("/api/orders", { token, method: "POST", body }));
+      onPlaced();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (order)
+    return (
+      <Modal title="Order placed" onClose={onClose}>
+        <div className="form">
+          <p className="d-desc">
+            Thank you, {d.name.split(" ")[0]}! Your order <strong>{order.number}</strong> has been received. We will call {d.phone} to confirm delivery.
+          </p>
+          <div className="co-lines">
+            <div className="co-line">
+              <span>Payment</span>
+              <span>{PAYMENTS.find((p) => p[0] === order.payment)?.[1]}</span>
+            </div>
+            <div className="co-line co-total">
+              <span>Total to pay</span>
+              <span className="mono">{fmt(order.total)}</span>
+            </div>
+          </div>
+          <button className="btn-main btn-wide" onClick={onClose}>
+            Continue shopping
+          </button>
+        </div>
+      </Modal>
+    );
+
+  if (!items.length)
+    return (
+      <Modal title="Checkout" onClose={onClose}>
+        <div className="form">
+          <p className="d-desc">Your bag is empty.</p>
+          <button className="btn-main btn-wide" onClick={onClose}>
+            Continue shopping
+          </button>
+        </div>
+      </Modal>
+    );
+
+  return (
+    <Modal title="Checkout" onClose={onClose}>
+      <p className="mono muted step-label">STEP {step} OF 2 · {step === 1 ? "DELIVERY" : "PAYMENT & REVIEW"}</p>
+      {step === 1 ? (
+        <form
+          className="form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setStep(2);
+          }}
+        >
+          <label className="field">
+            <span className="mono muted">FULL NAME</span>
+            <input autoComplete="name" maxLength={80} value={d.name} onChange={set("name")} required />
+          </label>
+          <label className="field">
+            <span className="mono muted">PHONE NUMBER</span>
+            <input type="tel" autoComplete="tel" placeholder="+256 700 000000" maxLength={30} value={d.phone} onChange={set("phone")} required />
+          </label>
+          <label className="field">
+            <span className="mono muted">DELIVERY ADDRESS</span>
+            <input autoComplete="street-address" placeholder="Street, area, landmark" maxLength={200} value={d.address} onChange={set("address")} required />
+          </label>
+          <label className="field">
+            <span className="mono muted">CITY / TOWN</span>
+            <input autoComplete="address-level2" maxLength={60} value={d.city} onChange={set("city")} required />
+          </label>
+          <label className="field">
+            <span className="mono muted">NOTE FOR THE DELIVERY PERSON (OPTIONAL)</span>
+            <input maxLength={300} value={d.note} onChange={set("note")} />
+          </label>
+          <button className="btn-main btn-wide">Continue to payment</button>
+        </form>
+      ) : (
+        <div className="form">
+          <div className="co-lines">
+            {items.map(({ product: p, qty }) => (
+              <div className="co-line" key={p.id}>
+                <span>
+                  {p.name} × {qty}
+                </span>
+                <span className="mono">{fmt(p.price * qty)}</span>
+              </div>
+            ))}
+            <div className="co-line">
+              <span className="muted">Subtotal</span>
+              <span className="mono">{fmt(subtotal)}</span>
+            </div>
+            <div className="co-line">
+              <span className="muted">Express shipping</span>
+              <span className="mono">{shipping ? fmt(shipping) : "Free"}</span>
+            </div>
+            <div className="co-line co-total">
+              <span>Total</span>
+              <span className="mono">{fmt(subtotal + shipping)}</span>
+            </div>
+          </div>
+
+          <div className="field">
+            <span className="mono muted">HOW WILL YOU PAY?</span>
+            {PAYMENTS.map(([id, label, hint]) => (
+              <label key={id} className={`care ${payment === id ? "care-on" : ""}`}>
+                <input type="radio" name="payment" checked={payment === id} onChange={() => setPayment(id)} />
+                <span className="care-text">
+                  <strong>{label}</strong>
+                  <span className="muted">{hint}</span>
+                </span>
+              </label>
+            ))}
+            <p className="mono muted type-hint">No card or payment details are collected on this website.</p>
+          </div>
+
+          <p className="mono muted order-meta">
+            Deliver to {d.name}, {d.phone}
+            <br />
+            {d.address}, {d.city}
+          </p>
+          {error && <p className="form-error">{error}</p>}
+          <button className="btn-main btn-wide" disabled={busy} onClick={place}>
+            {busy ? "Placing order…" : `Place order · ${fmt(subtotal + shipping)}`}
+          </button>
+          <button type="button" className="link form-switch" onClick={() => setStep(1)}>
+            ← Back to delivery details
+          </button>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+// One order. With onStatus (admin) the status can be changed; otherwise it is just shown.
+function OrderCard({ order: o, onStatus }) {
+  return (
+    <div className="order-card">
+      <div className="order-head">
+        <span>
+          <strong className="mono">{o.number}</strong> <span className="mono muted">· {new Date(o.createdAt).toLocaleString()}</span>
+        </span>
+        {onStatus ? (
+          <select className="order-status" value={o.status} onChange={(e) => onStatus(o.id, e.target.value)} aria-label="Order status">
+            {ORDER_STATUSES.map((s) => (
+              <option key={s} value={s}>
+                {cap(s)}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <span className={`pill ${statusClass(o.status)}`}>{cap(o.status)}</span>
+        )}
+      </div>
+      {o.items.map((i, k) => (
+        <div className="co-line" key={k}>
+          <span>
+            {i.name} × {i.qty}
+          </span>
+          <span className="mono">{fmt(i.price * i.qty)}</span>
+        </div>
+      ))}
+      <div className="co-line co-total">
+        <span>Total · {PAYMENTS.find((p) => p[0] === o.payment)?.[1] || o.payment}</span>
+        <span className="mono">{fmt(o.total)}</span>
+      </div>
+      <p className="mono muted order-meta">
+        {onStatus && o.customer.email ? <>Customer: {o.customer.name ? `${o.customer.name} · ` : ""}{o.customer.email}<br /></> : null}
+        {o.name} · {o.phone}
+        <br />
+        {o.address}, {o.city}
+        {o.note ? <><br />Note: {o.note}</> : null}
+      </p>
+    </div>
+  );
+}
+
+function MyOrdersModal({ token, onClose }) {
+  const [orders, setOrders] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api("/api/orders/mine", { token }).then(setOrders).catch((e) => setError(e.message));
+  }, [token]);
+  return (
+    <Modal title="My orders" wide onClose={onClose}>
+      {error && <p className="form-error">{error}</p>}
+      {!orders && !error && <p className="d-desc">Loading…</p>}
+      {orders && !orders.length && <p className="d-desc">You have not placed any orders yet.</p>}
+      <div className="orders-list">{(orders || []).map((o) => <OrderCard key={o.id} order={o} />)}</div>
+    </Modal>
+  );
+}
+
+function AdminOrders({ token }) {
+  const [orders, setOrders] = useState(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    api("/api/orders", { token }).then(setOrders).catch((e) => setError(e.message));
+  }, [token]);
+  const setStatus = async (id, status) => {
+    try {
+      const o = await api(`/api/orders/${id}/status`, { token, method: "PATCH", body: { status } });
+      setOrders((list) => list.map((x) => (x.id === id ? o : x)));
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+  return (
+    <section className="panel">
+      <h2 className="admin-h first">Orders {orders ? `(${orders.length})` : ""}</h2>
+      {error && <p className="form-error">{error}</p>}
+      {orders && !orders.length && <p className="d-desc">No orders yet.</p>}
+      <div className="orders-list">{(orders || []).map((o) => <OrderCard key={o.id} order={o} onStatus={setStatus} />)}</div>
+    </section>
   );
 }
 
@@ -949,7 +1202,7 @@ export default function CircuitCatalog() {
       return null;
     }
   });
-  const [modal, setModal] = useState(null); // "login" | "login-sell" | "sell"
+  const [modal, setModal] = useState(null); // "login" | "login-sell" | "login-checkout" | "sell" | "checkout" | "orders"
   const [toast, setToast] = useState("");
   const showToast = (msg) => {
     setToast(msg);
@@ -1026,6 +1279,10 @@ export default function CircuitCatalog() {
   }, []);  
 
   const upsertProduct = (p) => setDbProducts((list) => [...list.filter((x) => x.id !== p.id), withImg(p)]);
+  const checkout = () => {
+    setBagOpen(false);
+    setModal(auth ? "checkout" : "login-checkout");
+  };
   const removeProduct = (id) => {
     setDbProducts((list) => list.filter((x) => x.id !== id));
     if (id < 1000) setHiddenIds((h) => (h.includes(id) ? h : [...h, id]));
@@ -1143,6 +1400,11 @@ export default function CircuitCatalog() {
                 <span className="who-dot" aria-hidden="true" />
                 {displayName(auth.user)}
               </span>
+              {!isAdmin && (
+                <button className="bar-btn" onClick={() => setModal("orders")}>
+                  Orders
+                </button>
+              )}
               <button className="bar-btn logout-btn" onClick={logout}>
                 Log out
               </button>
@@ -1167,6 +1429,7 @@ export default function CircuitCatalog() {
         onQty={changeQty}
         onRemove={removeItem}
         onClear={() => setCart([])}
+        onCheckout={checkout}
       />
       {modal?.startsWith("login") && (
         <LoginModal
@@ -1175,7 +1438,9 @@ export default function CircuitCatalog() {
           onAuth={(data) => {
             setAuth(data);
             showToast(`Logged in as ${displayName(data.user)}`);
-            if (data.user.role === "admin") {
+            if (modal === "login-checkout") {
+              setModal("checkout"); // carry on with the purchase after logging in
+            } else if (data.user.role === "admin") {
               setModal(null);
               goAdmin(); // admins land on their own page
             } else if (modal === "login-sell" && data.user.role !== "seller") {
@@ -1196,6 +1461,10 @@ export default function CircuitCatalog() {
           onLogout={logout}
         />
       )}
+      {modal === "checkout" && auth && (
+        <CheckoutModal items={bagItems} user={auth.user} token={auth.token} onClose={() => setModal(null)} onPlaced={() => setCart([])} />
+      )}
+      {modal === "orders" && auth && <MyOrdersModal token={auth.token} onClose={() => setModal(null)} />}
       {adminRoute ? (
         isAdmin ? (
           <AdminPage
@@ -1549,6 +1818,17 @@ h1{font-size:44px;line-height:1.1;font-weight:600;letter-spacing:-.02em;margin:0
 .form-error{color:#ff8a80;font-size:14px;margin:0}
 .form-switch{align-self:center}
 .btn-main:disabled{opacity:.4;cursor:not-allowed}
+.step-label{font-size:11px;letter-spacing:.06em;margin:0 0 16px}
+.co-lines{display:flex;flex-direction:column;gap:10px;border:1px solid #2a2a2a;border-radius:16px;padding:14px 16px;background:#000}
+.co-line{display:flex;justify-content:space-between;gap:12px;font-size:14px}
+.co-line .mono{font-size:13px;white-space:nowrap}
+.co-total{border-top:1px solid #2a2a2a;padding-top:10px;font-weight:600;font-size:15px}
+.pill-red{background:#7a3b3b;color:#ffd7d3}
+.orders-list{display:flex;flex-direction:column;gap:14px}
+.order-card{border:1px solid #2a2a2a;border-radius:16px;padding:16px;background:#000;display:flex;flex-direction:column;gap:10px}
+.order-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.order-meta{font-size:12px;line-height:1.6;margin:0}
+.order-status{height:36px;border:1px solid #2a2a2a;border-radius:8px;background:#111;color:#f2f2f2;padding:0 10px;font:500 13px 'Outfit',sans-serif;cursor:pointer}
 .btn-danger{background:#000;color:#ff8a80;border:1px solid #7a3b3b}
 .btn-danger:hover{background:#2a1212}
 .btn-danger-on{background:#ff8a80;color:#000;border-color:#ff8a80}
