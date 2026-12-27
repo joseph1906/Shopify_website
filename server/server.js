@@ -43,6 +43,93 @@ const SUBS = ["routers", "mesh", "switches", "aps", "modems", "extenders"];
 const EXT = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif" };
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/* ---------- Email (order notifications) ---------- */
+// Orders for products that have no email of their own (the built-in products, older products) go to this address.
+const DEFAULT_ORDER_EMAIL = String(process.env.DEFAULT_ORDER_EMAIL || "josephsajsawasawa@gmail.com").trim().toLowerCase();
+let mailer = null;
+if (process.env.SMTP_USER && process.env.SMTP_PASS) {
+  const nodemailer = require("nodemailer");
+  const port = Number(process.env.SMTP_PORT || 465);
+  mailer = nodemailer.createTransport({
+    host: process.env.SMTP_HOST || "smtp.gmail.com",
+    port,
+    secure: port === 465,
+    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+  });
+} else {
+  console.warn("Note: SMTP_USER / SMTP_PASS are not set, so order emails are switched off (orders are still saved).");
+}
+const MAIL_FROM = process.env.MAIL_FROM || `Circuit <${process.env.SMTP_USER || "no-reply@localhost"}>`;
+const money = (n) => `$${Number(n).toFixed(2)}`;
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+async function sendMail(to, subject, { title, intro, lines, totals, delivery, footer }) {
+  if (!mailer || !to) return;
+  try {
+    const text = [
+      title, "", intro, "",
+      ...lines.map((l) => `${l.name} x ${l.qty}   ${money(l.price * l.qty)}`), "",
+      ...totals, "",
+      "Delivery address:", `${delivery.name}, ${delivery.phone}`, `${delivery.address}, ${delivery.city}`,
+      delivery.note ? `Note: ${delivery.note}` : "", "", footer,
+    ].join("\n");
+    const rows = lines
+      .map((l) => `<tr><td style="padding:6px 0;border-bottom:1px solid #eee">${esc(l.name)} × ${l.qty}</td><td style="padding:6px 0;border-bottom:1px solid #eee;text-align:right">${money(l.price * l.qty)}</td></tr>`)
+      .join("");
+    const html = `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#111;line-height:1.5">
+      <h2>${esc(title)}</h2><p>${esc(intro)}</p>
+      <table style="width:100%;border-collapse:collapse">${rows}</table>
+      <p><strong>${totals.map(esc).join("<br>")}</strong></p>
+      <h3>Delivery address</h3>
+      <p>${esc(delivery.name)} · ${esc(delivery.phone)}<br>${esc(delivery.address)}, ${esc(delivery.city)}${delivery.note ? `<br>Note: ${esc(delivery.note)}` : ""}</p>
+      <p style="color:#555">${esc(footer)}</p></div>`;
+    await mailer.sendMail({ from: MAIL_FROM, to, subject, text, html });
+    console.log(`Email sent to ${to}: ${subject}`);
+  } catch (e) {
+    console.error(`Could not send email to ${to}:`, e.message);
+  }
+}
+
+// After an order is placed: one email to each seller (or the default address) and one to the customer
+function notifyOrder({ order, lines, delivery, customerEmail }) {
+  const byRecipient = new Map();
+  for (const l of lines) byRecipient.set(l.email, [...(byRecipient.get(l.email) || []), l]);
+  for (const [to, items] of byRecipient) {
+    const sum = items.reduce((s, l) => s + l.price * l.qty, 0);
+    sendMail(to, `New order ${order.number}: deliver to ${delivery.city}`, {
+      title: `New order ${order.number}`,
+      intro: "A customer has ordered the products below. Payment is cash on delivery, so please collect the amount when you deliver.",
+      lines: items,
+      totals: [`Amount to collect in cash: ${money(sum)}`],
+      delivery,
+      footer: "Please deliver to the address above. The admin marks the order as delivered afterwards.",
+    });
+  }
+  if (EMAIL_RE.test(customerEmail || "")) {
+    sendMail(customerEmail, `Order ${order.number} confirmed: cash on delivery`, {
+      title: `Thank you, ${delivery.name.split(" ")[0]}!`,
+      intro: `Your order ${order.number} is confirmed. Payment method: cash on delivery. It will be delivered to the address below.`,
+      lines,
+      totals: [`Subtotal: ${money(order.subtotal)}`, `Shipping: ${order.shipping ? money(order.shipping) : "Free"}`, `Total to pay on delivery: ${money(order.total)}`],
+      delivery,
+      footer: "Please keep the exact cash amount ready when your order arrives.",
+    });
+  }
+}
+
+// When the admin marks an order as delivered, the customer gets a "payment received" email
+function notifyDelivered(order) {
+  if (!EMAIL_RE.test(order.customer.email || "")) return;
+  sendMail(order.customer.email, `Order ${order.number} delivered: payment received`, {
+    title: "Your order has been delivered",
+    intro: `Your order ${order.number} was delivered at the address below and your cash payment of ${money(order.total)} was received. Thank you for shopping with us!`,
+    lines: order.items,
+    totals: [`Paid in cash: ${money(order.total)}`],
+    delivery: { name: order.name, phone: order.phone, address: order.address, city: order.city, note: "" },
+    footer: "If anything is wrong with your order, please contact us.",
+  });
+}
+
 /* ---------- Database connection (built for Neon, which sleeps when idle) ---------- */
 const pool = new Pool({
   connectionString: DATABASE_URL,
@@ -266,14 +353,16 @@ app.post("/api/products", requireRole(["seller", "admin"]), upload.single("image
   const { name, category } = req.body;
   const price = Number(req.body.price);
   if (!name || !TYPES[category] || !(price > 0 && price < 1e7)) return res.status(400).json({ error: "Name, category and a valid price are required" });
+  const contactEmail = String(req.body.contactEmail || "").trim().toLowerCase().slice(0, 254);
+  if (!EMAIL_RE.test(contactEmail)) return res.status(400).json({ error: "Please enter the email address that should receive orders for this product" });
   if (!req.file) return res.status(400).json({ error: "A picture is required (PNG, JPG, WEBP or GIF, max 5 MB)" });
   const image = await saveImage(req.file);
   if (!image) return res.status(400).json({ error: "That file is not a valid PNG, JPG, WEBP or GIF image" });
   const sub = category === "networking" && SUBS.includes(req.body.sub) ? req.body.sub : null;
   const sku = `${category.slice(0, 2).toUpperCase()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
   const { rows } = await query(
-    "INSERT INTO products (category, sub, type, sku, name, specs, price, badge, in_stock, connectivity, image, seller_id) VALUES ($1,$2,$3,$4,$5,$6,$7,'New Drop',TRUE,'[]',$8,$9) RETURNING *",
-    [category, sub, TYPES[category], sku, String(name).slice(0, 120), String(req.body.specs || "").slice(0, 200), price, image, req.user.id]
+    "INSERT INTO products (category, sub, type, sku, name, specs, price, badge, in_stock, connectivity, image, seller_id, contact_email) VALUES ($1,$2,$3,$4,$5,$6,$7,'New Drop',TRUE,'[]',$8,$9,$10) RETURNING *",
+    [category, sub, TYPES[category], sku, String(name).slice(0, 120), String(req.body.specs || "").slice(0, 200), price, image, req.user.id, contactEmail]
   );
   res.status(201).json(toProduct(rows[0]));
 }));
@@ -333,12 +422,12 @@ app.post("/api/orders", requireRole(["customer", "seller", "admin"]), limiter(30
   if (!delivery.name || !/^[+\d][\d\s()-]{6,}$/.test(delivery.phone) || !delivery.address || !delivery.city) {
     return res.status(400).json({ error: "Please fill in your name, phone number, address and city" });
   }
-  if (!["cash", "mobile_money"].includes(req.body.payment)) return res.status(400).json({ error: "Please choose how you will pay" });
+  if (!["cash"].includes(req.body.payment)) return res.status(400).json({ error: "Please choose how you will pay" });
   const raw = Array.isArray(req.body.items) ? req.body.items.slice(0, 50) : [];
   if (!raw.length) return res.status(400).json({ error: "Your bag is empty" });
 
   const ids = [...new Set(raw.map((i) => Number(i.id)).filter(Number.isInteger))];
-  const known = new Map((await query("SELECT id, name, sku, price FROM products WHERE id = ANY($1::int[])", [ids])).rows.map((r) => [r.id, r]));
+  const known = new Map((await query("SELECT id, name, sku, price, contact_email FROM products WHERE id = ANY($1::int[])", [ids])).rows.map((r) => [r.id, r]));
   const hidden = new Set((await query("SELECT id FROM hidden_products WHERE id = ANY($1::int[])", [ids])).rows.map((r) => r.id));
   const lines = [];
   for (const i of raw) {
@@ -348,8 +437,8 @@ app.post("/api/orders", requireRole(["customer", "seller", "admin"]), limiter(30
     if (hidden.has(id)) return res.status(400).json({ error: "A product in your bag is no longer available" });
     const k = known.get(id);
     let line;
-    if (k) line = { id, name: k.name, sku: k.sku, price: Number(k.price), qty };
-    else if (id < 1000) line = { id, name: clean(i.name, 120), sku: clean(i.sku, 30), price: Number(i.price), qty };
+    if (k) line = { id, name: k.name, sku: k.sku, price: Number(k.price), qty, email: k.contact_email || DEFAULT_ORDER_EMAIL };
+    else if (id < 1000) line = { id, name: clean(i.name, 120), sku: clean(i.sku, 30), price: Number(i.price), qty, email: DEFAULT_ORDER_EMAIL };
     else return res.status(400).json({ error: "A product in your bag no longer exists" });
     if (!line.name || !(line.price > 0 && line.price < 1e6)) return res.status(400).json({ error: "One of the items in your bag is not valid" });
     lines.push(line);
@@ -371,7 +460,9 @@ app.post("/api/orders", requireRole(["customer", "seller", "admin"]), limiter(30
     }
     await client.query("COMMIT");
     const row = (await query(`${ORDER_SQL} WHERE o.id = $1 GROUP BY o.id, u.id`, [o.id])).rows[0];
-    res.status(201).json(toOrder(row));
+    const order = toOrder(row);
+    res.status(201).json(order);
+    notifyOrder({ order, lines, delivery, customerEmail: req.user.username }); // emails go out after the customer has their answer
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
     throw e;
@@ -398,10 +489,13 @@ app.patch("/api/orders/:id/status", requireRole(["admin"]), wrap(async (req, res
   const id = Number(req.params.id);
   const status = String(req.body.status || "");
   if (!Number.isInteger(id) || !ORDER_STATUSES.includes(status)) return res.status(400).json({ error: "Bad order or status" });
+  const before = (await query("SELECT status FROM orders WHERE id = $1", [id])).rows[0];
   await query("UPDATE orders SET status = $1 WHERE id = $2", [status, id]);
   const row = (await query(`${ORDER_SQL} WHERE o.id = $1 GROUP BY o.id, u.id`, [id])).rows[0];
   if (!row) return res.status(404).json({ error: "Order not found" });
-  res.json(toOrder(row));
+  const order = toOrder(row);
+  if (status === "delivered" && before && before.status !== "delivered") notifyDelivered(order);
+  res.json(order);
 }));
 
 // Admin: delete a product. Products added by sellers are removed completely. Built-in products
@@ -464,6 +558,7 @@ async function ensureSchema() {
     price NUMERIC(10,2) NOT NULL, badge TEXT DEFAULT 'In Stock', in_stock BOOLEAN DEFAULT TRUE,
     connectivity JSONB DEFAULT '[]', image TEXT, seller_id INTEGER REFERENCES users(id)
   )`);
+  await query("ALTER TABLE products ADD COLUMN IF NOT EXISTS contact_email TEXT"); // where orders for this product are emailed
   await query("CREATE TABLE IF NOT EXISTS site_content (k TEXT PRIMARY KEY, v TEXT)");
   await query("CREATE TABLE IF NOT EXISTS images (id SERIAL PRIMARY KEY, mime TEXT NOT NULL, data BYTEA NOT NULL)");
   await query("CREATE TABLE IF NOT EXISTS hidden_products (id INTEGER PRIMARY KEY)");

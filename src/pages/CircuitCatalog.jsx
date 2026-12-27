@@ -592,8 +592,8 @@ function LoginModal({ onClose, onAuth, intent }) {
   );
 }
 
-function SellModal({ token, onClose, onAdded, onLogout, title = "Sell a product" }) {
-  const blank = { name: "", category: "smartphones", sub: "routers", price: "", specs: "" };
+function SellModal({ token, onClose, onAdded, onLogout, defaultEmail = "", title = "Sell a product" }) {
+  const blank = { name: "", category: "smartphones", sub: "routers", price: "", specs: "", contactEmail: defaultEmail };
   const [f, setF] = useState(blank);
   const [file, setFile] = useState(null);
   const [error, setError] = useState("");
@@ -678,6 +678,11 @@ function SellModal({ token, onClose, onAdded, onLogout, title = "Sell a product"
         <label className="field">
           <span className="mono muted">SPECS (e.g. 128GB · 90Hz Display)</span>
           <input value={f.specs} onChange={set("specs")} maxLength={200} />
+        </label>
+        <label className="field">
+          <span className="mono muted">EMAIL FOR ORDERS OF THIS PRODUCT</span>
+          <input type="email" placeholder="you@example.com" maxLength={254} value={f.contactEmail} onChange={set("contactEmail")} required />
+          <span className="mono muted type-hint">When someone buys this product, the order and delivery address are emailed here.</span>
         </label>
         <div className="field">
           <span className="mono muted">PICTURE</span>
@@ -863,10 +868,8 @@ function AdminGate({ loggedIn, onLogin, onBack }) {
 }
 
 /* ---------- Checkout & orders ---------- */
-const PAYMENTS = [
-  ["cash", "Cash on delivery", "Pay the delivery person when your order arrives."],
-  ["mobile_money", "Mobile money on delivery", "Pay with mobile money when your order arrives."],
-];
+const PAYMENTS = [["cash", "Cash on delivery", "Pay in cash when your order arrives."]];
+const PAYMENT_LABELS = { cash: "Cash on delivery", mobile_money: "Mobile money on delivery" }; // (older orders may use mobile money)
 const FREE_SHIPPING_FROM = 99;
 const SHIPPING_FEE = 9.99;
 const ORDER_STATUSES = ["placed", "confirmed", "shipped", "delivered", "cancelled"];
@@ -907,12 +910,12 @@ function CheckoutModal({ items, user, token, onClose, onPlaced }) {
       <Modal title="Order placed" onClose={onClose}>
         <div className="form">
           <p className="d-desc">
-            Thank you, {d.name.split(" ")[0]}! Your order <strong>{order.number}</strong> has been received. We will call {d.phone} to confirm delivery.
+            Thank you, {d.name.split(" ")[0]}! Your order <strong>{order.number}</strong> has been received. We will call {d.phone} to confirm delivery.{user.username.includes("@") && ` A confirmation email is on its way to ${user.username}.`}
           </p>
           <div className="co-lines">
             <div className="co-line">
               <span>Payment</span>
-              <span>{PAYMENTS.find((p) => p[0] === order.payment)?.[1]}</span>
+              <span>{PAYMENT_LABELS[order.payment] || order.payment}</span>
             </div>
             <div className="co-line co-total">
               <span>Total to pay</span>
@@ -1007,7 +1010,7 @@ function CheckoutModal({ items, user, token, onClose, onPlaced }) {
                 </span>
               </label>
             ))}
-            <p className="mono muted type-hint">No card or payment details are collected on this website.</p>
+            <p className="mono muted type-hint">You pay in cash when your order arrives. We email you and the seller the order details and the delivery address.</p>
           </div>
 
           <p className="mono muted order-meta">
@@ -1057,7 +1060,7 @@ function OrderCard({ order: o, onStatus }) {
         </div>
       ))}
       <div className="co-line co-total">
-        <span>Total · {PAYMENTS.find((p) => p[0] === o.payment)?.[1] || o.payment}</span>
+        <span>Total · {PAYMENT_LABELS[o.payment] || o.payment}</span>
         <span className="mono">{fmt(o.total)}</span>
       </div>
       <p className="mono muted order-meta">
@@ -1455,6 +1458,7 @@ export default function CircuitCatalog() {
       {modal === "sell" && auth && (auth.user.role === "seller" || isAdmin) && (
         <SellModal
           title={isAdmin ? "Add a product" : "Sell a product"}
+          defaultEmail={auth.user.username.includes("@") ? auth.user.username : ""}
           token={auth.token}
           onClose={() => setModal(null)}
           onAdded={upsertProduct}
